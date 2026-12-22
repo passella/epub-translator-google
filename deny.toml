@@ -1,11 +1,19 @@
 [graph]
-all-features = false
-no-default-features = false
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+all-features = true
 
 [output]
 feature-depth = 1
 
 [advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+unmaintained = "workspace"
+unsound = "all"
 ignore = []
 
 [licenses]
@@ -23,6 +31,8 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.8
+unused-allowed-license = "allow"
+unused-license-exception = "allow"
 exceptions = []
 
 [licenses.private]
@@ -30,7 +40,7 @@ ignore = false
 registries = []
 
 [bans]
-multiple-versions = "warn"
+multiple-versions = "deny"
 wildcards = "deny"
 highlight = "all"
 workspace-default-features = "allow"
@@ -38,7 +48,9 @@ external-default-features = "allow"
 allow-workspace = false
 allow = []
 deny = []
-skip = []
+skip = [
+    { crate = "syn@2", reason = "Transitive proc-macro duplicate pulled by derive_more-impl and zeroize_derive alongside syn@3" },
+]
 skip-tree = []
 
 [sources]

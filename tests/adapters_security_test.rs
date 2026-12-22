@@ -186,16 +186,51 @@ async fn test_antigravity_prompt_uses_unique_nonce_delimiters_and_injection_guar
 }
 
 #[cfg(unix)]
+async fn wait_for_pid_termination(pid_file: &Path) -> bool {
+    let Ok(pid_str) = fs::read_to_string(pid_file) else {
+        return false;
+    };
+    let Ok(pid) = pid_str.trim().parse::<u32>() else {
+        return false;
+    };
+
+    let proc_stat = format!("/proc/{pid}/stat");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match fs::read_to_string(&proc_stat) {
+            Err(_) => return true,
+            Ok(stat_content) if stat_content.contains(") Z ") || stat_content.contains(") X ") => {
+                return true;
+            }
+            Ok(stat_content) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "Expected PID {pid} to terminate within 2s, last /proc/{pid}/stat: {stat_content}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_antigravity_timeout_and_kill_on_drop() {
-    let pid_file = unique_temp_path("agy_hang_pid", "txt");
-    let script = format!(
-        "#!/bin/sh\necho $$ > \"{}\"\ncat > /dev/null\nsleep 30\n",
-        pid_file.display()
+    let pid_file_1 = unique_temp_path("agy_hang_pid_1", "txt");
+    let script_1 = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\ncat > /dev/null\nexec sleep 30\n",
+        pid_file_1.display()
     );
-    let script_path = create_mock_script(&script, "mock_agy_hang");
+    let script_path_1 = create_mock_script(&script_1, "mock_agy_hang_1");
 
-    let adapter = AntigravityTranslatorAdapter::with_binary_path(&script_path, None)
+    let pid_file_2 = unique_temp_path("agy_hang_pid_2", "txt");
+    let script_2 = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\ncat > /dev/null\nexec sleep 30\n",
+        pid_file_2.display()
+    );
+    let script_path_2 = create_mock_script(&script_2, "mock_agy_hang_2");
+
+    let adapter = AntigravityTranslatorAdapter::with_binary_path(&script_path_1, None)
         .with_execution_timeout(Duration::from_millis(120))
         .with_retry_config(RetryConfig {
             max_attempts: 1,
@@ -230,7 +265,7 @@ async fn test_antigravity_timeout_and_kill_on_drop() {
         other => panic!("Expected timeout ProcessDetailed error, got {other:?}"),
     }
 
-    let zero_timeout_adapter = AntigravityTranslatorAdapter::with_binary_path(&script_path, None)
+    let zero_timeout_adapter = AntigravityTranslatorAdapter::with_binary_path(&script_path_2, None)
         .with_execution_timeout(Duration::ZERO)
         .with_retry_config(RetryConfig {
             max_attempts: 1,
@@ -260,18 +295,16 @@ async fn test_antigravity_timeout_and_kill_on_drop() {
         other => panic!("Expected clamped timeout ProcessDetailed error, got {other:?}"),
     }
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    if let Ok(pid_str) = fs::read_to_string(&pid_file)
-        && let Ok(pid) = pid_str.trim().parse::<u32>()
-    {
-        let proc_stat = format!("/proc/{pid}/stat");
-        if let Ok(stat_content) = fs::read_to_string(&proc_stat) {
-            assert!(stat_content.contains(") Z "));
-        }
-    }
+    assert!(
+        wait_for_pid_termination(&pid_file_1).await,
+        "Expected first mock process PID file to exist and terminate"
+    );
+    let _ = wait_for_pid_termination(&pid_file_2).await;
 
-    let _ = fs::remove_file(script_path);
-    let _ = fs::remove_file(pid_file);
+    let _ = fs::remove_file(script_path_1);
+    let _ = fs::remove_file(pid_file_1);
+    let _ = fs::remove_file(script_path_2);
+    let _ = fs::remove_file(pid_file_2);
 }
 
 #[test]
