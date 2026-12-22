@@ -3,9 +3,10 @@ name: Release
 on:
   push:
     branches:
+      - main
       - master
     tags:
-      - 'v[0-9]+.[0-9]+.[0-9]+*'
+      - 'v*.*.*'
   workflow_dispatch: {}
 
 permissions:
@@ -17,82 +18,260 @@ concurrency:
 
 jobs:
   check:
-    name: Format, Clippy & Tests
+    name: Version Parity, Format, Clippy, Audit & Tests
     runs-on: ubuntu-24.04
     permissions:
       contents: read # Read-only access for repository check and audit
     env:
       CARGO_INCREMENTAL: "0"
     outputs:
+      version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_release: ${{ steps.release_state.outputs.should_release }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Validate Cargo version and resolve release tag
+      - name: Validate Cargo.toml SemVer and tag parity
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
-          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-          SEMVER_REGEX='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.(0|[1-9][0-9]*|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?(\+([0-9a-zA-Z-]+(\.[0-9a-zA-Z-]+)*))?$'
-          if [[ ! "${CARGO_VERSION}" =~ ${SEMVER_REGEX} ]]; then
-            echo "Error: Cargo.toml package.version '${CARGO_VERSION}' is not valid SemVer 2.0.0." >&2
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+          import tomllib
+
+          SEMVER_RE = re.compile(
+              r"\A(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?"
+              r"(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?\Z",
+              re.ASCII,
+          )
+
+          with open("Cargo.toml", "rb") as fh:
+              cargo = tomllib.load(fh)
+
+          pkg = cargo.get("package", {})
+          name = pkg.get("name")
+          if name != "epub-translator-google":
+              print(f"Error: expected Cargo.toml package.name 'epub-translator-google', got '{name}'.", file=sys.stderr)
+              sys.exit(1)
+
+          version = pkg.get("version")
+          match = SEMVER_RE.fullmatch(version) if isinstance(version, str) else None
+          if match is None:
+              print(f"Error: Cargo.toml package.version '{version}' is not valid SemVer 2.0.0.", file=sys.stderr)
+              sys.exit(1)
+
+          expected_tag = f"v{version}"
+          if "\r" in expected_tag or "\n" in expected_tag:
+              print("Error: resolved release tag contains invalid newline characters.", file=sys.stderr)
+              sys.exit(1)
+
+          is_prerelease = "true" if match.group(4) is not None else "false"
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          ref_name = os.environ.get("REF_NAME", "")
+          ref_type = os.environ.get("REF_TYPE", "")
+
+          if event_name == "push":
+              if ref_type == "tag":
+                  if ref_name != expected_tag:
+                      print(
+                          f"Error: tag '{ref_name}' does not match Cargo.toml version '{expected_tag}'.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+              elif ref_type != "branch" or ref_name not in ("main", "master"):
+                  print(
+                      f"Error: push release requires main/master branch or matching SemVer tag (got ref_type='{ref_type}', ref='{ref_name}').",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          elif event_name == "workflow_dispatch":
+              if ref_type != "branch" or ref_name not in ("main", "master"):
+                  print(
+                      f"Error: workflow_dispatch release requires main/master branch (got ref_type='{ref_type}', ref='{ref_name}').",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+          else:
+              print(f"Error: unsupported event '{event_name}' for release workflow.", file=sys.stderr)
+              sys.exit(1)
+
+          github_output = os.environ["GITHUB_OUTPUT"]
+          with open(github_output, "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"tag={expected_tag}\n")
+              fh.write(f"is_prerelease={is_prerelease}\n")
+
+          print(f"Resolved release version={version}, tag={expected_tag}, prerelease={is_prerelease}, event={event_name}")
+          PY
+
+      - name: Verify commit is an ancestor of default branch
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          STATUS="$(gh api "repos/${GITHUB_REPOSITORY}/compare/heads/${DEFAULT_BRANCH}...${GITHUB_SHA}" --jq '.status')"
+          case "${STATUS}" in
+            identical|behind)
+              echo "Verified ${GITHUB_SHA} ancestry on ${DEFAULT_BRANCH} (compare status=${STATUS})."
+              ;;
+            *)
+              echo "Error: commit ${GITHUB_SHA} is not an ancestor of ${DEFAULT_BRANCH} (compare status=${STATUS})." >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check release immutability
+        id: release_state
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ENCODED_TAG="$(jq -rn --arg v "${TAG}" '$v|@uri')"
+          TAG_SHA=""
+          if REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${ENCODED_TAG}" 2>&1)"; then
+            OBJ_TYPE="$(printf '%s' "${REF_JSON}" | jq -r --arg r "refs/tags/${TAG}" 'if type == "array" then ([.[] | select(.ref == $r)][0].object.type // "") elif .ref == $r then (.object.type // "") else "" end')"
+            OBJ_SHA="$(printf '%s' "${REF_JSON}" | jq -r --arg r "refs/tags/${TAG}" 'if type == "array" then ([.[] | select(.ref == $r)][0].object.sha // "") elif .ref == $r then (.object.sha // "") else "" end')"
+            if [ -n "${OBJ_TYPE}" ] && [ -n "${OBJ_SHA}" ]; then
+              DEPTH=0
+              while [ "${OBJ_TYPE}" = "tag" ]; do
+                DEPTH=$((DEPTH + 1))
+                if [ "${DEPTH}" -gt 8 ]; then
+                  echo "Error: annotated tag dereference depth exceeded for '${TAG}'." >&2
+                  exit 1
+                fi
+                TAG_OBJ_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${OBJ_SHA}")"
+                OBJ_TYPE="$(printf '%s' "${TAG_OBJ_JSON}" | jq -r '.object.type // ""')"
+                OBJ_SHA="$(printf '%s' "${TAG_OBJ_JSON}" | jq -r '.object.sha // ""')"
+              done
+              if [ "${OBJ_TYPE}" != "commit" ] || [ -z "${OBJ_SHA}" ]; then
+                echo "Error: remote tag '${TAG}' resolved to unsupported object type '${OBJ_TYPE}'." >&2
+                exit 1
+              fi
+              TAG_SHA="${OBJ_SHA}"
+            fi
+          elif ! printf '%s' "${REF_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to query remote ref for tag '${TAG}': ${REF_JSON}" >&2
             exit 1
           fi
-          EXPECTED_TAG="v${CARGO_VERSION}"
-          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" && "${REF_NAME}" != "${EXPECTED_TAG}" ]]; then
-            echo "Error: Git tag '${REF_NAME}' does not match Cargo.toml version '${EXPECTED_TAG}'." >&2
+
+          RELEASE_EXISTS="false"
+          if RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${ENCODED_TAG}" 2>&1)"; then
+            RELEASE_EXISTS="true"
+          elif ! printf '%s' "${RELEASE_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to query GitHub Release for tag '${TAG}': ${RELEASE_JSON}" >&2
             exit 1
           fi
-          echo "tag=${EXPECTED_TAG}" >> "${GITHUB_OUTPUT}"
+
+          if [ "${EVENT_NAME}" = "push" ] && [ "${REF_TYPE}" != "tag" ]; then
+            if [ -n "${TAG_SHA}" ] || [ "${RELEASE_EXISTS}" = "true" ]; then
+              echo "Skipping release for '${TAG}': tag (${TAG_SHA:-absent}) or GitHub Release (exists=${RELEASE_EXISTS}) already exists (immutable release policy)."
+              printf 'should_release=false\n' >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          elif [ "${EVENT_NAME}" = "push" ] && [ "${REF_TYPE}" = "tag" ]; then
+            if [ -z "${TAG_SHA}" ] || [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "Error: remote tag '${TAG}' resolved to '${TAG_SHA:-absent}', expected '${GITHUB_SHA}'." >&2
+              exit 1
+            fi
+            if [ "${RELEASE_EXISTS}" = "true" ]; then
+              echo "Error: GitHub Release '${TAG}' already exists (immutable release policy)." >&2
+              exit 1
+            fi
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            if [ "${RELEASE_EXISTS}" = "true" ]; then
+              echo "Error: GitHub Release '${TAG}' already exists (immutable release policy)." >&2
+              exit 1
+            fi
+            if [ -n "${TAG_SHA}" ] && [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "Error: remote tag '${TAG}' already exists at '${TAG_SHA}', expected '${GITHUB_SHA}'." >&2
+              exit 1
+            fi
+          fi
+
+          printf 'should_release=true\n' >> "${GITHUB_OUTPUT}"
+
+      - name: Validate shell scripts (bash -n & shellcheck)
+        run: |
+          set -euo pipefail
+          command -v shellcheck >/dev/null 2>&1 || {
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends shellcheck
+          }
+          for script in install.sh uninstall.sh; do
+            test -f "${script}"
+            bash -n "${script}"
+          done
+          shellcheck install.sh uninstall.sh
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+          set -euo pipefail
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt --component clippy
           rustup default 1.99.0
 
       - name: Check formatting
         run: cargo fmt --check
 
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Run tests
         run: cargo test --locked
 
-      - name: Run cargo-deny policy check
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
-          arguments: --locked --all-features
-
-      - name: Run secure cargo-audit
+      - name: Install and run cargo-audit and cargo-deny
+        env:
+          CARGO_AUDIT_VERSION: "0.23.0"
+          CARGO_AUDIT_SHA256: "4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811"
+          CARGO_DENY_VERSION: "0.22.0"
+          CARGO_DENY_SHA256: "98c56e6a408bfa5c3c60744b6015aaa6aa08f743fdeb88386d06fca035bb1786"
         run: |
           set -euo pipefail
-          AUDIT_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cargo-audit.XXXXXX")"
-          trap 'rm -rf "${AUDIT_DIR}"' EXIT
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/security-audit.XXXXXX")"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
 
-          CARGO_AUDIT_VERSION="v0.23.0"
-          CARGO_AUDIT_ARCHIVE="cargo-audit-x86_64-unknown-linux-gnu-${CARGO_AUDIT_VERSION}.tgz"
-          CARGO_AUDIT_URL="https://github.com/rustsec/rustsec/releases/download/cargo-audit/${CARGO_AUDIT_VERSION}/${CARGO_AUDIT_ARCHIVE}"
-          CARGO_AUDIT_SHA256="b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59"
+          AUDIT_ARCHIVE="cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}.tgz"
+          AUDIT_URL="https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${CARGO_AUDIT_VERSION}/${AUDIT_ARCHIVE}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-redirs 3 -o "${TMP_DIR}/${AUDIT_ARCHIVE}" "${AUDIT_URL}"
+          printf '%s  %s/%s\n' "${CARGO_AUDIT_SHA256}" "${TMP_DIR}" "${AUDIT_ARCHIVE}" | sha256sum -c -
+          tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${AUDIT_ARCHIVE}" -C "${TMP_DIR}"
+          AUDIT_BIN="${TMP_DIR}/cargo-audit-x86_64-unknown-linux-musl-v${CARGO_AUDIT_VERSION}/cargo-audit"
+          "${AUDIT_BIN}" audit --file Cargo.lock --deny warnings
 
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-redirs 3 "${CARGO_AUDIT_URL}" -o "${AUDIT_DIR}/${CARGO_AUDIT_ARCHIVE}"
-          printf '%s  %s\n' "${CARGO_AUDIT_SHA256}" "${AUDIT_DIR}/${CARGO_AUDIT_ARCHIVE}" | sha256sum -c -
-          tar --no-same-owner --no-same-permissions -xzf "${AUDIT_DIR}/${CARGO_AUDIT_ARCHIVE}" -C "${AUDIT_DIR}" --strip-components=1
-
-          "${AUDIT_DIR}/cargo-audit" audit --deny warnings
+          DENY_ARCHIVE="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          DENY_URL="https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/${DENY_ARCHIVE}"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-redirs 3 -o "${TMP_DIR}/${DENY_ARCHIVE}" "${DENY_URL}"
+          printf '%s  %s/%s\n' "${CARGO_DENY_SHA256}" "${TMP_DIR}" "${DENY_ARCHIVE}" | sha256sum -c -
+          tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${DENY_ARCHIVE}" -C "${TMP_DIR}"
+          DENY_BIN="${TMP_DIR}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          "${DENY_BIN}" --manifest-path Cargo.toml --locked --all-features check
 
   build:
     name: Build Static Musl (${{ matrix.target }})
     needs: [check]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read # Read-only access for repository checkout
@@ -115,17 +294,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Install musl toolchain
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain with musl target
         env:
           TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
           rustup toolchain install 1.99.0 --profile minimal --target "${TARGET}"
           rustup default 1.99.0
 
@@ -153,63 +335,66 @@ jobs:
           mkdir -p dist staging
 
           install -m 0755 "${BIN_PATH}" staging/epub-translator-google
-          cp README.md staging/README.md
+          install -m 0644 README.md staging/README.md
           tar -czf "dist/epub-translator-google-${TAG}-${TARGET}.tar.gz" -C staging epub-translator-google README.md
 
           install -m 0755 "${BIN_PATH}" "dist/${BIN_NAME}"
           ls -lh dist/
 
-      - name: Upload target artifact
+      - name: Upload release artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
           path: dist/
           if-no-files-found: error
 
-  smoke-x86_64:
-    name: Smoke Test Static Musl (x86_64)
+  smoke:
+    name: Smoke Test Static Musl (${{ matrix.target }})
     needs: [check, build]
-    runs-on: ubuntu-24.04
+    if: needs.check.outputs.should_release == 'true'
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read # Read-only access for artifact download
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            bin_name: epub-translator-google-linux-x86_64
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            bin_name: epub-translator-google-linux-aarch64
 
     steps:
-      - name: Download x86_64 musl artifact
+      - name: Download musl artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: x86_64-unknown-linux-musl
+          name: ${{ matrix.target }}
           path: dist
 
-      - name: Validate static musl binary and tarball on x86_64
+      - name: Validate static musl binary, tarball and offline EPUB verify
         env:
           TAG: ${{ needs.check.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
         run: |
           set -euo pipefail
-          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/smoke-x86_64.XXXXXX")"
+          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/smoke-${TARGET}.XXXXXX")"
           trap 'rm -rf "${SMOKE_DIR}"' EXIT
 
-          chmod +x dist/epub-translator-google-linux-x86_64
-          file dist/epub-translator-google-linux-x86_64
-          file dist/epub-translator-google-linux-x86_64 | grep -iE 'static|statically'
-          ./dist/epub-translator-google-linux-x86_64 --version
-          ./dist/epub-translator-google-linux-x86_64 --help
-
-          tar -xzf "dist/epub-translator-google-${TAG}-x86_64-unknown-linux-musl.tar.gz" -C "${SMOKE_DIR}"
-          test -f "${SMOKE_DIR}/README.md"
-          test -x "${SMOKE_DIR}/epub-translator-google"
-          "${SMOKE_DIR}/epub-translator-google" --version
-          "${SMOKE_DIR}/epub-translator-google" --help
-
-      - name: Run offline EPUB verify smoke test on x86_64
-        env:
-          TAG: ${{ needs.check.outputs.tag }}
-        run: |
-          set -euo pipefail
-          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/smoke-verify-x86_64.XXXXXX")"
-          trap 'rm -rf "${SMOKE_DIR}"' EXIT
+          chmod 0755 "dist/${BIN_NAME}"
+          file "dist/${BIN_NAME}"
+          file "dist/${BIN_NAME}" | grep -iE 'static|statically'
+          "./dist/${BIN_NAME}" --version
+          "./dist/${BIN_NAME}" --help
 
           mkdir -p "${SMOKE_DIR}/bin"
-          tar -xzf "dist/epub-translator-google-${TAG}-x86_64-unknown-linux-musl.tar.gz" -C "${SMOKE_DIR}/bin"
+          tar -xzf "dist/epub-translator-google-${TAG}-${TARGET}.tar.gz" -C "${SMOKE_DIR}/bin"
+          test -f "${SMOKE_DIR}/bin/README.md"
+          test -x "${SMOKE_DIR}/bin/epub-translator-google"
+          "${SMOKE_DIR}/bin/epub-translator-google" --version
+          "${SMOKE_DIR}/bin/epub-translator-google" --help
 
           SMOKE_DIR="${SMOKE_DIR}" python3 - <<'PY'
           import os
@@ -262,108 +447,7 @@ jobs:
           with zipfile.ZipFile(invalid_epub, "w") as zf:
               zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_DEFLATED)
           PY
-          "${SMOKE_DIR}/bin/epub-translator-google" verify "${SMOKE_DIR}/valid.epub"
-          if "${SMOKE_DIR}/bin/epub-translator-google" verify "${SMOKE_DIR}/invalid.epub"; then
-            echo "Expected verify to fail on invalid EPUB without stored mimetype" >&2
-            exit 1
-          fi
 
-  smoke-aarch64:
-    name: Smoke Test Static Musl (aarch64)
-    needs: [check, build]
-    runs-on: ubuntu-24.04-arm
-    permissions:
-      contents: read # Read-only access for artifact download
-
-    steps:
-      - name: Download aarch64 musl artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: aarch64-unknown-linux-musl
-          path: dist
-
-      - name: Validate static musl binary and tarball on aarch64
-        env:
-          TAG: ${{ needs.check.outputs.tag }}
-        run: |
-          set -euo pipefail
-          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/smoke-aarch64.XXXXXX")"
-          trap 'rm -rf "${SMOKE_DIR}"' EXIT
-
-          chmod +x dist/epub-translator-google-linux-aarch64
-          file dist/epub-translator-google-linux-aarch64
-          file dist/epub-translator-google-linux-aarch64 | grep -iE 'static|statically'
-          ./dist/epub-translator-google-linux-aarch64 --version
-          ./dist/epub-translator-google-linux-aarch64 --help
-
-          tar -xzf "dist/epub-translator-google-${TAG}-aarch64-unknown-linux-musl.tar.gz" -C "${SMOKE_DIR}"
-          test -f "${SMOKE_DIR}/README.md"
-          test -x "${SMOKE_DIR}/epub-translator-google"
-          "${SMOKE_DIR}/epub-translator-google" --version
-          "${SMOKE_DIR}/epub-translator-google" --help
-
-      - name: Run offline EPUB verify smoke test on aarch64
-        env:
-          TAG: ${{ needs.check.outputs.tag }}
-        run: |
-          set -euo pipefail
-          SMOKE_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/smoke-verify-aarch64.XXXXXX")"
-          trap 'rm -rf "${SMOKE_DIR}"' EXIT
-
-          mkdir -p "${SMOKE_DIR}/bin"
-          tar -xzf "dist/epub-translator-google-${TAG}-aarch64-unknown-linux-musl.tar.gz" -C "${SMOKE_DIR}/bin"
-
-          SMOKE_DIR="${SMOKE_DIR}" python3 - <<'PY'
-          import os
-          import zipfile
-
-          smoke_dir = os.environ["SMOKE_DIR"]
-          valid_epub = os.path.join(smoke_dir, "valid.epub")
-          invalid_epub = os.path.join(smoke_dir, "invalid.epub")
-
-          with zipfile.ZipFile(valid_epub, "w") as zf:
-              zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_STORED)
-              zf.writestr(
-                  "META-INF/container.xml",
-                  '<?xml version="1.0" encoding="UTF-8"?>'
-                  '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
-                  "<rootfiles>"
-                  '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
-                  "</rootfiles>"
-                  "</container>",
-                  compress_type=zipfile.ZIP_DEFLATED,
-              )
-              zf.writestr(
-                  "OEBPS/content.opf",
-                  '<?xml version="1.0" encoding="UTF-8"?>'
-                  '<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">'
-                  '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
-                  '<dc:identifier id="uid">smoke-test</dc:identifier>'
-                  "<dc:title>Smoke</dc:title>"
-                  "<dc:language>en</dc:language>"
-                  "</metadata>"
-                  "<manifest>"
-                  '<item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
-                  "</manifest>"
-                  "<spine>"
-                  '<itemref idref="ch1"/>'
-                  "</spine>"
-                  "</package>",
-                  compress_type=zipfile.ZIP_DEFLATED,
-              )
-              zf.writestr(
-                  "OEBPS/ch1.xhtml",
-                  '<?xml version="1.0" encoding="UTF-8"?>'
-                  '<html xmlns="http://www.w3.org/1999/xhtml">'
-                  "<head><title>Smoke</title></head>"
-                  "<body><p>Hello</p></body>"
-                  "</html>",
-                  compress_type=zipfile.ZIP_DEFLATED,
-              )
-
-          with zipfile.ZipFile(invalid_epub, "w") as zf:
-              zf.writestr("mimetype", b"application/epub+zip", compress_type=zipfile.ZIP_DEFLATED)
-          PY
           "${SMOKE_DIR}/bin/epub-translator-google" verify "${SMOKE_DIR}/valid.epub"
           if "${SMOKE_DIR}/bin/epub-translator-google" verify "${SMOKE_DIR}/invalid.epub"; then
             echo "Expected verify to fail on invalid EPUB without stored mimetype" >&2
@@ -372,8 +456,10 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [check, build, smoke-x86_64, smoke-aarch64]
+    needs: [check, build, smoke]
+    if: needs.check.outputs.should_release == 'true' && ((github.event_name == 'push' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) || (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')))
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write # Write access for publishing release tags and assets
       pull-requests: read # Read-only access for fetching pull request notes
@@ -384,19 +470,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
-
-      - name: Clean dist directory
-        run: rm -rf dist
 
       - name: Download all release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: '*-unknown-linux-musl'
           path: dist
           merge-multiple: true
 
-      - name: Generate unified SHA256SUMS.txt
+      - name: Generate and verify SHA256SUMS.txt
         env:
           TAG: ${{ needs.check.outputs.tag }}
         run: |
@@ -409,6 +492,7 @@ jobs:
               "epub-translator-google-linux-x86_64" \
               "epub-translator-google-linux-aarch64" \
               > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
           )
           ls -lh dist/
           cat dist/SHA256SUMS.txt
@@ -416,27 +500,21 @@ jobs:
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            dist/epub-translator-google-${{ needs.check.outputs.tag }}-x86_64-unknown-linux-musl.tar.gz
-            dist/epub-translator-google-${{ needs.check.outputs.tag }}-aarch64-unknown-linux-musl.tar.gz
-            dist/epub-translator-google-linux-x86_64
-            dist/epub-translator-google-linux-aarch64
+          subject-path: dist/*
 
       - name: Generate release notes
         id: release_notes
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          NOTES_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/release-notes.XXXXXX")"
-          trap 'rm -f "${NOTES_DIR}/pr.json"' EXIT
-          trap 'rm -rf "${NOTES_DIR}"' ERR
-
-          PR_JSON_PATH="${NOTES_DIR}/pr.json"
-          NOTES_PATH="${NOTES_DIR}/release_notes.md"
+          PR_JSON_PATH="$(mktemp "${RUNNER_TEMP:-/tmp}/pr.XXXXXX.json")"
+          trap 'rm -f "${PR_JSON_PATH}"' EXIT
+          NOTES_PATH="$(mktemp "${RUNNER_TEMP:-/tmp}/release-notes.XXXXXX.md")"
           gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" > "${PR_JSON_PATH}" || true
+          export PR_JSON_PATH NOTES_PATH
 
-          PR_JSON_PATH="${PR_JSON_PATH}" NOTES_PATH="${NOTES_PATH}" python3 - <<'PY'
+          python3 - <<'PY'
           import json
           import os
           import subprocess
@@ -451,7 +529,9 @@ jobs:
                       data = json.load(fh)
                   if isinstance(data, list):
                       merged = [p for p in data if isinstance(p, dict) and p.get("merged_at")]
-                      pr = merged[0] if merged else None
+                      pr = merged[0] if merged else (data[0] if data else None)
+                  elif isinstance(data, dict):
+                      pr = data
                   else:
                       pr = None
                   if pr:
@@ -471,26 +551,83 @@ jobs:
           with open(notes_path, "w", encoding="utf-8") as fh:
               fh.write(notes)
           PY
-          echo "notes_file=${NOTES_PATH}" >> "${GITHUB_OUTPUT}"
+
+          printf 'notes_file=%s\n' "${NOTES_PATH}" >> "${GITHUB_OUTPUT}"
 
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.check.outputs.tag }}
-          NOTES_FILE: ${{ steps.release_notes.outputs.notes_file }}
-          GITHUB_SHA: ${{ github.sha }}
+          IS_PRERELEASE: ${{ needs.check.outputs.is_prerelease }}
+          REF_TYPE: ${{ github.ref_type }}
+          RELEASE_NOTES_FILE: ${{ steps.release_notes.outputs.notes_file }}
         run: |
           set -euo pipefail
-          trap 'rm -rf "$(dirname "${NOTES_FILE}")"' EXIT
-          if gh release view "${TAG}" &>/dev/null; then
-            gh release delete "${TAG}" --yes --cleanup-tag || true
+          trap 'rm -f "${RELEASE_NOTES_FILE}"' EXIT
+          ENCODED_TAG="$(jq -rn --arg v "${TAG}" '$v|@uri')"
+          TAG_SHA=""
+          if REF_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${ENCODED_TAG}" 2>&1)"; then
+            OBJ_TYPE="$(printf '%s' "${REF_JSON}" | jq -r --arg r "refs/tags/${TAG}" 'if type == "array" then ([.[] | select(.ref == $r)][0].object.type // "") elif .ref == $r then (.object.type // "") else "" end')"
+            OBJ_SHA="$(printf '%s' "${REF_JSON}" | jq -r --arg r "refs/tags/${TAG}" 'if type == "array" then ([.[] | select(.ref == $r)][0].object.sha // "") elif .ref == $r then (.object.sha // "") else "" end')"
+            if [ -z "${OBJ_TYPE}" ] || [ -z "${OBJ_SHA}" ]; then
+              if [ "${REF_TYPE}" = "tag" ]; then
+                echo "Error: remote tag ref 'refs/tags/${TAG}' was not found." >&2
+                exit 1
+              fi
+            else
+              DEPTH=0
+              while [ "${OBJ_TYPE}" = "tag" ]; do
+                DEPTH=$((DEPTH + 1))
+                if [ "${DEPTH}" -gt 8 ]; then
+                  echo "Error: annotated tag dereference depth exceeded for '${TAG}'." >&2
+                  exit 1
+                fi
+                TAG_OBJ_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${OBJ_SHA}")"
+                OBJ_TYPE="$(printf '%s' "${TAG_OBJ_JSON}" | jq -r '.object.type // ""')"
+                OBJ_SHA="$(printf '%s' "${TAG_OBJ_JSON}" | jq -r '.object.sha // ""')"
+              done
+              if [ "${OBJ_TYPE}" != "commit" ] || [ -z "${OBJ_SHA}" ]; then
+                echo "Error: remote tag '${TAG}' resolved to unsupported object type '${OBJ_TYPE}'." >&2
+                exit 1
+              fi
+              TAG_SHA="${OBJ_SHA}"
+            fi
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            echo "Error: failed to resolve remote ref for tag '${TAG}': ${REF_JSON}" >&2
+            exit 1
+          elif ! printf '%s' "${REF_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to query remote ref for tag '${TAG}': ${REF_JSON}" >&2
+            exit 1
           fi
-          gh release create "${TAG}" \
-            "dist/epub-translator-google-${TAG}-x86_64-unknown-linux-musl.tar.gz" \
-            "dist/epub-translator-google-${TAG}-aarch64-unknown-linux-musl.tar.gz" \
-            "dist/epub-translator-google-linux-x86_64" \
-            "dist/epub-translator-google-linux-aarch64" \
-            "dist/SHA256SUMS.txt" \
-            --title "${TAG}" \
-            --notes-file "${NOTES_FILE}" \
+
+          if [ "${REF_TYPE}" = "tag" ] && [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "Error: remote tag '${TAG}' points to '${TAG_SHA}', expected '${GITHUB_SHA}'." >&2
+            exit 1
+          fi
+          if [ "${REF_TYPE}" != "tag" ] && [ -n "${TAG_SHA}" ] && [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+            echo "Error: remote tag '${TAG}' already exists at '${TAG_SHA}', expected '${GITHUB_SHA}'." >&2
+            exit 1
+          fi
+          if RELEASE_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${ENCODED_TAG}" 2>&1)"; then
+            echo "Error: GitHub Release '${TAG}' already exists (immutable release policy)." >&2
+            exit 1
+          elif ! printf '%s' "${RELEASE_JSON}" | grep -q 'HTTP 404'; then
+            echo "Error: failed to verify absence of GitHub Release '${TAG}': ${RELEASE_JSON}" >&2
+            exit 1
+          fi
+
+          RELEASE_ARGS=(
+            "${TAG}"
+            dist/*
+            --title "${TAG}"
+            --notes-file "${RELEASE_NOTES_FILE}"
             --target "${GITHUB_SHA}"
+          )
+          if [ "${REF_TYPE}" = "tag" ]; then
+            RELEASE_ARGS+=(--verify-tag)
+          fi
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${RELEASE_ARGS[@]}"
